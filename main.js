@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const https = require('https')
+const crypto = require('crypto')
 const { spawn } = require('child_process')
 
 let win = null
@@ -193,6 +194,7 @@ async function checkUpdate() {
       }
     }
     const assets = (rel.assets || []).filter((a) => /\.exe$/i.test(a.name))
+    const hashAsset = (rel.assets || []).find((a) => /\.sha256$/i.test(a.name)) || null
     if (cmpVer(tag, cur) <= 0) return { ok: true, current: cur, latest: tag, hasUpdate: false }
     return {
       ok: true,
@@ -200,7 +202,14 @@ async function checkUpdate() {
       latest: tag,
       hasUpdate: true,
       notes: rel.body || '',
-      asset: assets[0] ? { name: assets[0].name, url: assets[0].browser_download_url, size: assets[0].size } : null,
+      asset: assets[0]
+        ? {
+            name: assets[0].name,
+            url: assets[0].browser_download_url,
+            size: assets[0].size,
+            sha256Url: hashAsset ? hashAsset.browser_download_url : '',
+          }
+        : null,
       page: rel.html_url,
     }
   } catch (err) {
@@ -229,36 +238,124 @@ async function checkUpdate() {
   }
 }
 
-function downloadTo(url, dest) {
+/** 往渲染端报进度：phase = connect / download / verify / launch / error */
+function emitProgress(payload) {
+  try {
+    if (win && !win.isDestroyed()) win.webContents.send('update-progress', payload)
+  } catch {}
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** 单次下载，支持断点续传；返回落盘路径 */
+/** 拉一小段文本（.sha256 文件用） */
+function fetchText(url, depth = 0) {
   return new Promise((resolve, reject) => {
+    if (depth > 6) return reject(new Error('跳转太多'))
+    https
+      .get(url, { headers: { 'User-Agent': 'FrameStepStudio' }, timeout: 15000 }, (res) => {
+        const code = res.statusCode || 0
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume()
+          return resolve(fetchText(res.headers.location, depth + 1))
+        }
+        if (code !== 200) {
+          res.resume()
+          return reject(new Error('读取失败 ' + code))
+        }
+        let buf = ''
+        res.on('data', (d) => (buf += d))
+        res.on('end', () => resolve(buf))
+      })
+      .on('error', reject)
+  })
+}
+
+function humanSize(n) {
+  const b = Number(n) || 0
+  if (b < 1024) return b + ' B'
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB'
+  return (b / 1048576).toFixed(1) + ' MB'
+}
+
+/** 去掉 Windows 的“来自网络”标记，免得运行时被 SmartScreen 挡 */
+function stripMOTW(file) {
+  if (process.platform !== 'win32') return
+  try {
+    fs.unlinkSync(file + ':Zone.Identifier')
+  } catch {}
+}
+
+function downloadOnce(url, dest, expectedSize) {
+  return new Promise((resolve, reject) => {
+    const part = dest + '.part'
+    let offset = 0
+    try {
+      offset = fs.statSync(part).size
+    } catch {
+      offset = 0
+    }
+    if (expectedSize > 0 && offset > expectedSize) {
+      try {
+        fs.unlinkSync(part)
+      } catch {}
+      offset = 0
+    }
     const go = (u, depth) => {
-      if (depth > 6) return reject(new Error('跳转太多'))
-      https
-        .get(u, { headers: { 'User-Agent': 'FrameStepStudio' } }, (res) => {
-          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            res.resume()
-            return go(res.headers.location, depth + 1)
-          }
-          if (res.statusCode !== 200) {
-            res.resume()
-            return reject(new Error('下载失败 ' + res.statusCode))
-          }
-          const tmp = dest + '.part'
-          const f = fs.createWriteStream(tmp)
-          res.pipe(f)
-          f.on('finish', () => {
-            f.close(() => {
-              try {
-                fs.renameSync(tmp, dest)
-                resolve(dest)
-              } catch (e) {
-                reject(e)
-              }
-            })
+      if (depth > 8) return reject(new Error('下载地址跳转太多次'))
+      const headers = { 'User-Agent': 'FrameStepStudio', Accept: '*/*' }
+      if (offset > 0) headers.Range = `bytes=${offset}-`
+      const req = https.get(u, { headers, timeout: 30000 }, (res) => {
+        const code = res.statusCode || 0
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume()
+          return go(res.headers.location, depth + 1)
+        }
+        if (code === 416) {
+          // 续传位置不合法，从头来
+          res.resume()
+          try {
+            fs.unlinkSync(part)
+          } catch {}
+          offset = 0
+          return go(u, depth + 1)
+        }
+        if (code !== 200 && code !== 206) {
+          res.resume()
+          return reject(new Error(`服务器返回 ${code}（下载地址可能失效）`))
+        }
+        const len = parseInt(res.headers['content-length'] || '0', 10)
+        const total = code === 206 ? offset + len : len || expectedSize || 0
+        if (code === 200 && offset > 0) {
+          // 服务器不支持续传，重新写
+          offset = 0
+        }
+        let got = offset
+        const f = fs.createWriteStream(part, { flags: offset > 0 ? 'a' : 'w' })
+        res.on('data', (chunk) => {
+          got += chunk.length
+          emitProgress({
+            phase: 'download',
+            received: got,
+            total,
+            percent: total ? Math.min(100, (got / total) * 100) : 0,
           })
-          f.on('error', reject)
         })
-        .on('error', reject)
+        res.on('timeout', () => {
+          res.destroy(new Error('下载超时（30 秒没有数据）'))
+        })
+        res.on('error', (e) => {
+          f.destroy()
+          reject(e)
+        })
+        res.pipe(f)
+        f.on('finish', () => {
+          f.close(() => resolve({ path: part, size: got }))
+        })
+        f.on('error', reject)
+      })
+      req.on('timeout', () => req.destroy(new Error('连接超时')))
+      req.on('error', (e) => reject(e))
     }
     go(url, 0)
   })
@@ -343,18 +440,88 @@ ipcMain.handle('app-version', () => ({ version: app.getVersion(), repo: REPO }))
 
 ipcMain.handle('check-update', async () => checkUpdate())
 
+/** 程序所在目录能写就写旁边，不能写（比如装在 Program Files）就退到下载目录 */
+function writableDir() {
+  const dir = exeDir()
+  try {
+    fs.accessSync(dir, fs.constants.W_OK)
+    return dir
+  } catch {
+    return app.getPath('downloads')
+  }
+}
+
+let installing = false
+
 ipcMain.handle('install-update', async (_e, asset) => {
   if (!asset || !asset.url) return { ok: false, error: '没有可下载的安装包' }
-  const dir = exeDir()
-  const name = /^v/i.test(asset.name || '') ? asset.name : '帧序-' + (asset.name || 'new.exe')
-  const dest = path.join(dir, name.replace(/\.exe$/i, '') + '-new.exe')
+  if (installing) return { ok: false, error: '已经在下载了，等这次结束' }
+  const dir = writableDir()
+  const baseName = String(asset.name || 'FrameStepStudio-new.exe').replace(/\.exe$/i, '')
+  const dest = path.join(dir, baseName + '.exe')
+  const part = dest + '.part'
+  let lastErr = null
+  installing = true
   try {
-    await downloadTo(asset.url, dest)
-    const child = spawn('cmd', ['/c', 'start', '', dest], { detached: true, stdio: 'ignore', windowsHide: true })
-    child.unref()
-    return { ok: true, path: dest }
-  } catch (err) {
-    return { ok: false, error: String(err && err.message ? err.message : err) }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      emitProgress({ phase: 'connect', attempt, message: attempt > 1 ? `第 ${attempt} 次重试…` : '正在连接…' })
+      const r = await downloadOnce(asset.url, dest, asset.size || 0)
+      emitProgress({ phase: 'verify', message: '正在校验文件…' })
+      const expected = asset.size || 0
+      const got = r.size || (fs.existsSync(part) ? fs.statSync(part).size : 0)
+      if (expected > 0 && got !== expected) {
+        throw new Error(`文件不完整：下到 ${humanSize(got)} / 应为 ${humanSize(expected)}`)
+      }
+      if (got < 1024 * 1024) throw new Error('下到的文件太小，不是安装包')
+      if (asset.sha256Url) {
+        let want = ''
+        try {
+          want = (await fetchText(asset.sha256Url)).split(/\s+/)[0].toLowerCase()
+        } catch {
+          emitProgress({ phase: 'verify', message: '没取到校验文件，这次跳过哈希检查' })
+        }
+        if (want) {
+          const have = crypto.createHash('sha256').update(fs.readFileSync(part)).digest('hex')
+          if (want !== have) {
+            try {
+              fs.unlinkSync(part)
+            } catch {}
+            throw new Error('哈希对不上，文件下坏了，已删掉重下')
+          }
+        }
+      }
+      stripMOTW(part)
+      fs.renameSync(part, dest)
+      emitProgress({ phase: 'launch', message: '正在启动新版…' })
+      const child = spawn(dest, [], { detached: true, stdio: 'ignore' })
+      child.on('error', () => {
+        try {
+          if (process.platform === 'win32') spawn('cmd', ['/c', 'start', '', dest], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+        } catch {}
+      })
+      child.unref()
+      emitProgress({ phase: 'done', path: dest, message: '新版已启动' })
+      return { ok: true, path: dest }
+    } catch (err) {
+      lastErr = err
+      emitProgress({
+        phase: 'error',
+        message: String(err && err.message ? err.message : err),
+        attempt,
+        retryable: attempt < 3,
+      })
+      if (attempt < 3) await sleep(1200)
+    }
+  }
+  return {
+    ok: false,
+    error: String(lastErr && lastErr.message ? lastErr.message : lastErr),
+    path: dest,
+    part,
+  }
+  } finally {
+    installing = false
   }
 })
 

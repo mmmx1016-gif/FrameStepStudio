@@ -178,6 +178,8 @@ function newFeature(name) {
     id: uid(),
     name: name || '未命名功能',
     groupPolicies: {},
+    sections: [],
+    judge: newJudge(),
     createdAt: Date.now(),
     updatedAt: Date.now(),
     sourceVideoName: '',
@@ -219,6 +221,118 @@ function migrateFeature(feature) {
     })
   })
   return changed
+}
+
+// ---------------- 功能级判定 / 功能内分组 ----------------
+const JUDGE_KINDS = [
+  { id: 'STEP_OK', cn: '某一步走完', hint: '指定那一步执行完（含它的框和条件）就算成立', need: 'step' },
+  { id: 'BOX_STATE', cn: '某个框的状态', hint: '指定步骤里的某个框，要求它出现 / 不出现', need: 'box' },
+  { id: 'GROUP_OK', cn: '某个分组通过', hint: '这个分组里的步骤整体走完就算成立', need: 'group' },
+  { id: 'FEATURE_DONE', cn: '另一条功能走完', hint: '引用别的功能，它整条跑完就算成立（做前置判断用）', need: 'feature' },
+]
+const JUDGE_KIND_CN = Object.fromEntries(JUDGE_KINDS.map((k) => [k.id, k.cn]))
+const JUDGE_LOGIC = [
+  { id: 'ALL', cn: '全部满足', hint: '每一条都成立才算通过（与）' },
+  { id: 'ANY', cn: '任一满足', hint: '有一条成立就算通过（或）' },
+  { id: 'NOR', cn: '全都不满足', hint: '每一条都不成立才算通过' },
+  { id: 'MIN', cn: '至少 N 条', hint: '成立的条件达到指定条数就算通过' },
+]
+const JUDGE_LOGIC_CN = Object.fromEntries(JUDGE_LOGIC.map((k) => [k.id, k.cn]))
+const JUDGE_TIMING = [
+  { id: 'BEFORE', cn: '开始前先判', hint: '进这条功能之前先检查，不通过就不开始' },
+  { id: 'AFTER', cn: '跑完再判', hint: '整条功能执行完再检查，用来确认结果' },
+  { id: 'BOTH', cn: '前后都判', hint: '开始前和跑完后各判一次，两次都要过' },
+]
+const JUDGE_TIMING_CN = Object.fromEntries(JUDGE_TIMING.map((k) => [k.id, k.cn]))
+const JUDGE_FAIL = [
+  { id: 'ABORT', cn: '停在这里', hint: '整条功能算失败，直接结束' },
+  { id: 'RETRY_FEATURE', cn: '整条功能重跑', hint: '从头再跑一遍，次数用完还不过就算失败' },
+  { id: 'SKIP_FEATURE', cn: '跳过这条功能', hint: '不报错，直接换下一条功能' },
+]
+const JUDGE_FAIL_CN = Object.fromEntries(JUDGE_FAIL.map((k) => [k.id, k.cn]))
+
+function newJudge() {
+  return {
+    enabled: false,
+    timing: 'AFTER',
+    logic: 'ALL',
+    minCount: 1,
+    timeoutMs: 3000,
+    onFail: 'ABORT',
+    retries: 1,
+    conditions: [],
+  }
+}
+
+function ensureFeatureExtra(feature) {
+  if (!feature.sections) feature.sections = []
+  if (!feature.judge) feature.judge = newJudge()
+  ;(feature.steps || []).forEach((st) => {
+    if (st.sectionId === undefined) st.sectionId = ''
+  })
+  return feature
+}
+
+function judgeUsable(j) {
+  return !!(j && j.enabled && (j.conditions || []).length)
+}
+
+function judgeCondText(c, feature) {
+  const k = c.kind || 'STEP_OK'
+  const step = (feature.steps || []).find((s) => s.id === c.stepId)
+  const stepNo = step ? (feature.steps || []).indexOf(step) + 1 : 0
+  if (k === 'STEP_OK') return step ? `第 ${stepNo} 步走完` : '（未选步骤）'
+  if (k === 'BOX_STATE') {
+    if (!step) return '（未选步骤）'
+    const bi = step.boxes.filter(boxValid).findIndex((b) => b.id === c.boxId)
+    return `第 ${stepNo} 步的框 ${bi >= 0 ? bi + 1 : '?'} ${c.visible === false ? '不出现' : '出现'}`
+  }
+  if (k === 'GROUP_OK') {
+    const sec = (feature.sections || []).find((x) => x.id === c.sectionId)
+    return sec ? `分组「${sec.name}」通过` : '（未选分组）'
+  }
+  if (k === 'FEATURE_DONE') {
+    const other = (window.S && S.features ? S.features : []).find((x) => x.id === c.featureId)
+    return other ? `功能「${other.name}」走完` : '（未选功能）'
+  }
+  return JUDGE_KIND_CN[k] || k
+}
+
+function judgeSummary(j, feature) {
+  if (!j || !j.enabled) return '未启用'
+  const conds = (j.conditions || []).map((c) => judgeCondText(c, feature))
+  if (!conds.length) return '开了但没加条件'
+  let body = ''
+  if (j.logic === 'ANY') body = conds.join(' 或 ')
+  else if (j.logic === 'NOR') body = '以下都不成立：' + conds.join('、')
+  else if (j.logic === 'MIN') body = `凑够 ${j.minCount || 1} 条：` + conds.join('、')
+  else body = conds.join(' 且 ')
+  return `${body}（${JUDGE_TIMING_CN[j.timing] || '跑完再判'}，不通过→${JUDGE_FAIL_CN[j.onFail] || '停下'}）`
+}
+
+/** 功能判定导出成 JSON（脚本直接读这段决定这条功能算不算过） */
+function judgeJson(j, feature, indent) {
+  const pad = indent || '  '
+  if (!judgeUsable(j)) return 'null'
+  const rows = (j.conditions || []).map((c) => {
+    const step = (feature.steps || []).find((s) => s.id === c.stepId)
+    const stepNo = step ? (feature.steps || []).indexOf(step) + 1 : 0
+    if (c.kind === 'STEP_OK') return `{"kind": "STEP_OK", "step": ${stepNo}}`
+    if (c.kind === 'BOX_STATE') {
+      const bi = step ? step.boxes.filter(boxValid).findIndex((b) => b.id === c.boxId) + 1 : 0
+      return `{"kind": "BOX_STATE", "step": ${stepNo}, "box": ${bi}, "state": ${quote(c.visible === false ? 'NOT_VISIBLE' : 'VISIBLE')}}`
+    }
+    if (c.kind === 'GROUP_OK') return `{"kind": "GROUP_OK", "group": ${quote(c.sectionId || '')}}`
+    return `{"kind": "FEATURE_DONE", "featureId": ${quote(c.featureId || '')}, "featureName": ${quote(c.featureName || '')}}`
+  })
+  return (
+    `{` +
+    `"enabled": true, "timing": ${quote(j.timing || 'AFTER')}, "logic": ${quote(j.logic || 'ALL')},` +
+    ` "minCount": ${j.minCount || 1}, "timeoutMs": ${j.timeoutMs || 0},` +
+    ` "onFail": ${quote(j.onFail || 'ABORT')}, "retries": ${j.retries || 0},` +
+    ` "conditions": [${rows.join(', ')}]` +
+    `}`
+  )
 }
 
 const LINK_OUTCOMES = [
@@ -460,19 +574,35 @@ async function buildFeatureJson(feature, dirName, names) {
   lines.push(`  "resampled": true,`)
   const mism = aspectMismatch(feature)
   lines.push(`  "aspectMismatch": [${mism.join(',')}],`)
+  lines.push(`  "judge": ${judgeJson(feature.judge, feature, '  ')},`)
+  const usedSections = (feature.sections || []).filter((sec) =>
+    steps.some((st) => st.sectionId === sec.id)
+  )
+  const secRows = usedSections.map((sec) => {
+    const mem = steps.filter((st) => st.sectionId === sec.id)
+    const orders = mem.map((st) => {
+      const i = steps.indexOf(st)
+      return names[i] ? names[i].order : 0
+    })
+    return `{"id": ${quote(sec.id)}, "name": ${quote(sec.name)}, "steps": [${orders.join(', ')}]}`
+  })
+  lines.push(`  "groups": [${secRows.join(', ')}],`)
   lines.push(`  "stepCount": ${groups.size},`)
   lines.push('  "steps": [')
   ;[...groups.values()].forEach((members, gi) => {
     const gid = members[0].step.groupId || ''
     const policy = gid ? (feature.groupPolicies || {})[gid] : null
-    lines.push(stepJson(members, bw, bh, policy) + (gi === groups.size - 1 ? '' : ','))
+    lines.push(
+      stepJson(members, bw, bh, policy, members[0].step.sectionId || '') +
+        (gi === groups.size - 1 ? '' : ',')
+    )
   })
   lines.push('  ]')
   lines.push('}')
   return lines.join('\n')
 }
 
-function stepJson(members, bw, bh, policy) {
+function stepJson(members, bw, bh, policy, sectionId) {
   const main = members[0].step
   const mainName = members[0].name
   const out = []
@@ -484,6 +614,7 @@ function stepJson(members, bw, bh, policy) {
   out.push(`      "note": ${quote(main.note)},`)
   out.push(`      "state": ${quote(main.stateLabel)},`)
   out.push(`      "source": ${quote(main.source)},`)
+  out.push(`      "group": ${sectionId ? quote(sectionId) : 'null'},`)
   out.push(`      "waitOnly": ${main.source === 'WAIT_ONLY'},`)
   out.push(`      "settleMs": ${main.settleMs},`)
   out.push(`      "timeMs": ${main.timeMs || 0},`)

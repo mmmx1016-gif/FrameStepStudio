@@ -42,6 +42,7 @@ async function loadDB() {
     S.features = data.features || []
     let migrated = false
     S.features.forEach((f) => {
+      ensureFeatureExtra(f)
       if (migrateFeature(f)) migrated = true
     })
     if (migrated) await window.api.saveDB(JSON.stringify({ features: S.features }))
@@ -133,13 +134,139 @@ async function doCheckUpdate(silent) {
     if (!silent) toast('新版 v' + res.latest + ' 还没上传安装包，去 Releases 页面看看')
     return
   }
-  const size = res.asset.size ? `\n下载大小约 ${(res.asset.size / 1024 / 1024).toFixed(0)} MB` : ''
-  const ok = await askConfirm(`有新版 v${res.latest}（现在 v${res.current}），下完直接启动新版？${size}`)
+  const size = res.asset.size ? `（约 ${(res.asset.size / 1024 / 1024).toFixed(0)} MB）` : ''
+  const ok = await askConfirm(`有新版 v${res.latest}（现在 v${res.current}），现在下载并启动？${size}`)
   if (!ok) return
-  toast('正在下载新版…', 60000)
-  const r = await window.api.installUpdate(res.asset)
-  if (r && r.ok) toast('新版已下载并启动，这个旧窗口可以关掉了', 6000)
-  else toast('下载失败：' + ((r && r.error) || '未知错误'))
+  startUpdate(res.asset, res.latest, res.page)
+}
+
+// ---------------- 更新进度 ----------------
+let upd = { open: false, phase: 'idle', percent: 0, received: 0, total: 0, msg: '', error: '', asset: null, latest: '', page: '', startedAt: 0 }
+
+function fmtMB(n) {
+  return (n / 1048576).toFixed(1) + ' MB'
+}
+
+function drawUpdateModal() {
+  const mask = el('#modalMask')
+  if (!upd.open) {
+    mask.classList.remove('show')
+    mask.innerHTML = ''
+    return
+  }
+  const pct = Math.max(0, Math.min(100, upd.percent || 0))
+  const speed =
+    upd.phase === 'download' && upd.received > 0 && upd.startedAt
+      ? (upd.received / 1048576 / Math.max(0.5, (Date.now() - upd.startedAt) / 1000)).toFixed(1) + ' MB/s'
+      : ''
+  const bar =
+    upd.phase === 'error'
+      ? `<div style="height:6px;border-radius:3px;background:#f2dede;overflow:hidden"><div style="height:100%;width:${pct}%;background:#e23b3b"></div></div>`
+      : `<div style="height:6px;border-radius:3px;background:#EDEDF0;overflow:hidden">
+           <div style="height:100%;width:${upd.phase === 'done' ? 100 : pct}%;background:${upd.phase === 'done' ? '#2f9e44' : '#1C1C1E'};transition:width .18s"></div>
+         </div>`
+  const sub =
+    upd.phase === 'connect'
+      ? '正在连接…'
+      : upd.phase === 'download'
+      ? `${fmtMB(upd.received)}${upd.total ? ' / ' + fmtMB(upd.total) : ''}${speed ? ' · ' + speed : ''}`
+      : upd.phase === 'verify'
+      ? '正在校验文件…'
+      : upd.phase === 'launch'
+      ? '正在启动新版…'
+      : upd.phase === 'done'
+      ? '新版已经启动，这个窗口可以关掉了'
+      : upd.phase === 'error'
+      ? '下载没完成'
+      : '准备中…'
+
+  const actions =
+    upd.phase === 'error'
+      ? `<button class="btn" id="uPage">去发布页手动下载</button>
+         <button class="btn primary" id="uRetry">重试</button>
+         <button class="btn ghost" id="uClose">关闭</button>`
+      : upd.phase === 'done'
+      ? `<button class="btn primary" id="uClose">知道了</button>`
+      : `<button class="btn ghost" id="uClose" disabled>下载中…</button>`
+
+  mask.innerHTML = `<div class="modal" style="width:440px">
+    <h3>更新到 v${esc(upd.latest)}</h3>
+    ${bar}
+    <div style="margin-top:8px;font-size:12px;color:var(--sub)">${esc(sub)}</div>
+    ${
+      upd.phase === 'error'
+        ? `<div style="margin-top:10px;padding:10px;border-radius:8px;background:#FCF1F1;border:1px solid #F3D6D6;font-size:12px;color:#B02A2A;line-height:1.5;word-break:break-all">${esc(
+            upd.error
+          )}</div>
+           <div class="hint" style="margin-top:8px">${
+             upd.received > 1024 * 1024
+               ? '已经下到的部分保留着，点「重试」会接着下，不用从头来。'
+               : '多半是网络或发布页的问题，点「重试」再试一次；一直不行就去发布页手动下。'
+           }</div>`
+        : ''
+    }
+    <div class="actions">${actions}</div>
+  </div>`
+  mask.classList.add('show')
+  el('#uClose')?.addEventListener('click', () => {
+    upd.open = false
+    drawUpdateModal()
+  })
+  el('#uRetry')?.addEventListener('click', () => {
+    upd.phase = 'connect'
+    upd.error = ''
+    upd.percent = 0
+    upd.received = 0
+    upd.startedAt = Date.now()
+    drawUpdateModal()
+    runUpdateDownload()
+  })
+  el('#uPage')?.addEventListener('click', () => {
+    if (window.api.openExternal && upd.page) window.api.openExternal(upd.page)
+  })
+}
+
+function onUpdateProgress(p) {
+  if (!p) return
+  upd.phase = p.phase || upd.phase
+  if (p.phase === 'download') {
+    upd.received = p.received || 0
+    upd.total = p.total || upd.total
+    upd.percent = p.percent || 0
+  }
+  if (p.phase === 'error') {
+    upd.error = p.message || '下载失败'
+    // 第 1、2 次失败主进程会自动重试，这里不当成终止
+    if (p.retryable) upd.phase = 'connect'
+  }
+  if (p.phase === 'done') upd.percent = 100
+  if (upd.open) drawUpdateModal()
+}
+
+let updateListenerReady = false
+
+async function startUpdate(asset, latest, page) {
+  if (!updateListenerReady && window.api.onUpdateProgress) {
+    window.api.onUpdateProgress(onUpdateProgress)
+    updateListenerReady = true
+  }
+  upd = { open: true, phase: 'connect', percent: 0, received: 0, total: asset.size || 0, msg: '', error: '', asset, latest, page: page || '', startedAt: Date.now() }
+  drawUpdateModal()
+  await runUpdateDownload()
+}
+
+async function runUpdateDownload() {
+  upd.error = ''
+  const r = await window.api.installUpdate(upd.asset)
+  if (r && r.ok) {
+    upd.phase = 'done'
+    upd.percent = 100
+  } else {
+    upd.phase = 'error'
+    upd.error = (r && r.error) || '未知错误'
+    if (r && r.path) upd.error += `（目标文件：${r.path}）`
+  }
+  if (upd.open) drawUpdateModal()
 }
 
 function renderEmpty() {
@@ -226,7 +353,14 @@ function renderDetail(f) {
         ${steps.filter((s) => s.enabled).length} 步 · ${totalBoxes} 个框 ·
         基准 ${bw ? bw + '×' + bh : '未设置'}
         <button class="btn mini" id="btnBase" style="margin-left:8px">改基准分辨率</button>
+        <button class="btn mini" id="btnJudge" style="margin-left:6px" title="这条功能整体算不算成功，由这里的条件决定；导出时会给脚本读">功能判定${judgeUsable(f.judge) ? ' · 已设' : ''}</button>
+        <button class="btn mini" id="btnSections" style="margin-left:6px" title="把步骤分成段落，便于查看和用「分组通过」做条件">分组 ${(f.sections || []).length}</button>
       </div>
+      ${
+        judgeUsable(f.judge)
+          ? `<div class="hint" style="margin-top:6px">判定：${esc(judgeSummary(f.judge, f))}</div>`
+          : ''
+      }
       <div class="step-grid">${cards || '<div class="empty" style="height:220px"><div class="big">还没有步骤</div><div class="small">下面导入图片或抽帧</div></div>'}</div>
       <div class="bottom-bar">
         ${
@@ -255,6 +389,8 @@ function renderDetail(f) {
     })
 
   bindDetail(f)
+  el('#btnJudge')?.addEventListener('click', () => openFeaturePanel(f))
+  el('#btnSections')?.addEventListener('click', () => openFeaturePanel(f))
 }
 
 function bindDetail(f) {
@@ -1541,6 +1677,288 @@ function askPolicy(current, variantCount) {
     }
     draw()
   })
+}
+
+// ---------------- 功能判定 / 功能内分组 ----------------
+function openFeaturePanel(f) {
+  ensureFeatureExtra(f)
+  const draft = JSON.parse(JSON.stringify(f.judge || newJudge()))
+  let tab = 'judge'
+  let sections = JSON.parse(JSON.stringify(f.sections || []))
+
+  const steps = f.steps || []
+  const stepOptions = (sel) =>
+    steps
+      .map((st, i) => `<option value="${st.id}" ${st.id === sel ? 'selected' : ''}>第 ${i + 1} 步 · ${esc(st.stateLabel || st.note || '未命名')}</option>`)
+      .join('')
+  const boxOptions = (st, sel) => {
+    if (!st) return ''
+    return st.boxes
+      .filter(boxValid)
+      .map((b, bi) => `<option value="${b.id}" ${b.id === sel ? 'selected' : ''}>框 ${bi + 1} · ${esc(boxSummary(b))}</option>`)
+      .join('')
+  }
+  const groupOptions = (sel) =>
+    sections.map((sec) => `<option value="${sec.id}" ${sec.id === sel ? 'selected' : ''}>${esc(sec.name)}</option>`).join('')
+  const featOptions = (sel) =>
+    (S.features || [])
+      .filter((x) => x.id !== f.id)
+      .map((x) => `<option value="${x.id}" ${x.id === sel ? 'selected' : ''}>${esc(x.name)}</option>`)
+      .join('')
+
+  const condRow = (c, i) => {
+    const kind = c.kind || 'STEP_OK'
+    const st = steps.find((x) => x.id === c.stepId)
+    let target = ''
+    if (kind === 'STEP_OK') {
+      target = `<select data-c="step" data-i="${i}"><option value="">选择步骤</option>${stepOptions(c.stepId)}</select>`
+    } else if (kind === 'BOX_STATE') {
+      target =
+        `<select data-c="step" data-i="${i}"><option value="">选择步骤</option>${stepOptions(c.stepId)}</select>` +
+        `<select data-c="box" data-i="${i}">${boxOptions(st, c.boxId) || '<option value="">先选步骤</option>'}</select>` +
+        `<select data-c="visible" data-i="${i}">
+           <option value="1" ${c.visible !== false ? 'selected' : ''}>出现</option>
+           <option value="0" ${c.visible === false ? 'selected' : ''}>不出现</option>
+         </select>`
+    } else if (kind === 'GROUP_OK') {
+      target = `<select data-c="section" data-i="${i}"><option value="">选择分组</option>${groupOptions(c.sectionId)}</select>`
+    } else {
+      target = `<select data-c="feature" data-i="${i}"><option value="">选择功能</option>${featOptions(c.featureId)}</select>`
+    }
+    return `<div class="cond-row" data-row="${i}">
+      <select data-c="kind" data-i="${i}">
+        ${JUDGE_KINDS.map((k) => `<option value="${k.id}" ${k.id === kind ? 'selected' : ''}>${k.cn}</option>`).join('')}
+      </select>
+      ${target}
+      <span class="del" data-delcond="${i}">删除</span>
+    </div>`
+  }
+
+  const draw = () => {
+    const mask = el('#modalMask')
+    const logicHint = (JUDGE_LOGIC.find((x) => x.id === draft.logic) || JUDGE_LOGIC[0]).hint
+    const lastCond = draft.conditions[draft.conditions.length - 1] || {}
+    const kindHint = (JUDGE_KINDS.find((k) => k.id === lastCond.kind) || JUDGE_KINDS[0]).hint
+    mask.innerHTML = `<div class="modal" style="width:560px;max-height:86vh;overflow:auto">
+      <h3>「${esc(f.name)}」的判定</h3>
+      <div class="tabs">
+        <span class="tab ${tab === 'judge' ? 'on' : ''}" data-tab="judge">功能判定</span>
+        <span class="tab ${tab === 'sections' ? 'on' : ''}" data-tab="sections">功能内分组</span>
+      </div>
+      ${
+        tab === 'judge'
+          ? `
+        <div class="hint" style="margin:8px 0 10px">这里管的是「整条功能算不算跑成了」，写脚本时直接读这段判断。和每个框自己的「等出现 / 等消失」不冲突：那些是框的识别时间，这里是功能级门槛。</div>
+        <div class="row-between">
+          <div><b style="font-size:13px">启用功能判定</b><div class="hint" style="margin-top:2px">关掉就只看步骤能不能走完</div></div>
+          <button class="btn mini ${draft.enabled ? 'primary' : ''}" id="fToggle">${draft.enabled ? '已启用' : '未启用'}</button>
+        </div>
+        ${
+          draft.enabled
+            ? `
+        <div class="field" style="margin-top:14px"><label>什么时候判</label>
+          <div class="opt-row">
+            ${JUDGE_TIMING.map(
+              (t) => `<span class="chip ${draft.timing === t.id ? 'on' : ''}" data-timing="${t.id}" title="${t.hint}">${t.cn}</span>`
+            ).join('')}
+          </div>
+          <div class="hint" style="margin-top:6px">${(JUDGE_TIMING.find((t) => t.id === draft.timing) || JUDGE_TIMING[1]).hint}</div>
+        </div>
+        <div class="field"><label>条件怎么组合</label>
+          <div class="opt-row">
+            ${JUDGE_LOGIC.map(
+              (l) => `<span class="chip ${draft.logic === l.id ? 'on' : ''}" data-logic="${l.id}" title="${l.hint}">${l.cn}</span>`
+            ).join('')}
+          </div>
+          <div class="hint" style="margin-top:6px">${logicHint}</div>
+        </div>
+        ${
+          draft.logic === 'MIN'
+            ? `<div class="field"><label>至少几条成立</label><input type="number" id="fMin" value="${draft.minCount}" min="1" max="20" step="1" /></div>`
+            : ''
+        }
+        <div class="field"><label>条件（${draft.conditions.length} 条）</label>
+          ${draft.conditions.map(condRow).join('') || '<div class="hint">还没有条件，点下面「加一条」。</div>'}
+          <div class="hint" style="margin-top:4px">${kindHint}</div>
+          <button class="btn mini" id="fAddCond" style="margin-top:8px">加一条</button>
+        </div>
+        <div class="field"><label>最多等多久 (ms)</label>
+          <input type="number" id="fTimeout" value="${draft.timeoutMs}" min="0" max="120000" step="500" />
+          <div class="hint" style="margin-top:4px">条件要等画面出现时，最多等这么久；超过就按不通过处理。</div>
+        </div>
+        <div class="field"><label>不通过怎么办</label>
+          <div class="opt-row">
+            ${JUDGE_FAIL.map(
+              (x) => `<span class="chip ${draft.onFail === x.id ? 'on' : ''}" data-fail="${x.id}" title="${x.hint}">${x.cn}</span>`
+            ).join('')}
+          </div>
+          <div class="hint" style="margin-top:6px">${(JUDGE_FAIL.find((x) => x.id === draft.onFail) || JUDGE_FAIL[0]).hint}</div>
+        </div>
+        ${
+          draft.onFail === 'RETRY_FEATURE'
+            ? `<div class="field"><label>最多重跑几次</label><input type="number" id="fRetries" value="${draft.retries}" min="0" max="10" step="1" /></div>`
+            : ''
+        }
+        <div class="hint" style="margin-top:8px">现在：${judgeSummary(draft, f)}</div>`
+            : '<div class="hint" style="margin:10px 0">没启用功能判定，这条功能只要步骤能走完就算过。</div>'
+        }`
+          : `
+        <div class="hint" style="margin:8px 0 10px">分组只是把步骤归堆，方便看、方便判定（上面可以选「某个分组通过」当条件）。这里的分组和「关联为变体」不是一回事：变体是同一位置的多张图，分组是流程里的段落。</div>
+        <div class="field"><label>已有分组</label>
+          ${
+            sections.length
+              ? sections
+                  .map(
+                    (sec, i) =>
+                      `<div class="cond-row"><span style="flex:1">${esc(sec.name)}<span class="hint" style="margin-left:6px">${steps.filter((st) => st.sectionId === sec.id).length} 步</span></span>
+                       <span data-rename="${i}">改名</span><span class="del" data-delsec="${i}">删除</span></div>`
+                  )
+                  .join('')
+              : '<div class="hint">还没有分组</div>'
+          }
+          <button class="btn mini" id="fAddSec" style="margin-top:8px">新建分组</button>
+        </div>
+        <div class="field"><label>每步归到哪个分组</label>
+          ${
+            steps.length
+              ? steps
+                  .map(
+                    (st, i) =>
+                      `<div class="cond-row"><span style="flex:1">第 ${i + 1} 步 · ${esc(st.stateLabel || st.note || '未命名')}</span>
+                        <select data-sec="${i}"><option value="">不分组</option>${groupOptions(st.sectionId)}</select></div>`
+                  )
+                  .join('')
+              : '<div class="hint">还没有步骤</div>'
+          }
+        </div>`
+      }
+      <div class="actions">
+        <button class="btn" id="mCancel">取消</button>
+        <button class="btn primary" id="mOk">保存</button>
+      </div>
+    </div>`
+    mask.classList.add('show')
+
+    mask.querySelectorAll('[data-tab]').forEach((n) =>
+      n.addEventListener('click', () => {
+        tab = n.dataset.tab
+        draw()
+      })
+    )
+    el('#fToggle')?.addEventListener('click', () => {
+      draft.enabled = !draft.enabled
+      draw()
+    })
+    mask.querySelectorAll('[data-timing]').forEach((n) =>
+      n.addEventListener('click', () => {
+        draft.timing = n.dataset.timing
+        draw()
+      })
+    )
+    mask.querySelectorAll('[data-logic]').forEach((n) =>
+      n.addEventListener('click', () => {
+        draft.logic = n.dataset.logic
+        draw()
+      })
+    )
+    mask.querySelectorAll('[data-fail]').forEach((n) =>
+      n.addEventListener('click', () => {
+        draft.onFail = n.dataset.fail
+        draw()
+      })
+    )
+    el('#fMin')?.addEventListener('input', (e) => {
+      draft.minCount = Math.max(1, +e.target.value || 1)
+    })
+    el('#fRetries')?.addEventListener('input', (e) => {
+      draft.retries = Math.max(0, +e.target.value || 0)
+    })
+    el('#fTimeout')?.addEventListener('input', (e) => {
+      draft.timeoutMs = Math.max(0, +e.target.value || 0)
+    })
+    el('#fAddCond')?.addEventListener('click', () => {
+      draft.conditions.push({ kind: 'STEP_OK', stepId: '', boxId: '', visible: true, sectionId: '', featureId: '' })
+      draw()
+    })
+    mask.querySelectorAll('[data-delcond]').forEach((n) =>
+      n.addEventListener('click', () => {
+        draft.conditions.splice(+n.dataset.delcond, 1)
+        draw()
+      })
+    )
+    mask.querySelectorAll('select[data-c]').forEach((sel) =>
+      sel.addEventListener('change', () => {
+        const i = +sel.dataset.i
+        const c = draft.conditions[i]
+        if (sel.dataset.c === 'kind') {
+          c.kind = sel.value
+          c.stepId = ''
+          c.boxId = ''
+        } else if (sel.dataset.c === 'step') {
+          c.stepId = sel.value
+          const st = steps.find((x) => x.id === sel.value)
+          c.boxId = st ? (st.boxes.filter(boxValid)[0] || {}).id || '' : ''
+        } else if (sel.dataset.c === 'box') c.boxId = sel.value
+        else if (sel.dataset.c === 'visible') c.visible = sel.value === '1'
+        else if (sel.dataset.c === 'section') c.sectionId = sel.value
+        else if (sel.dataset.c === 'feature') {
+          c.featureId = sel.value
+          const other = S.features.find((x) => x.id === sel.value)
+          c.featureName = other ? other.name : ''
+        }
+        draw()
+      })
+    )
+    el('#fAddSec')?.addEventListener('click', async () => {
+      const name = await askText('分组名（比如「开局」「点进副本」）', `分组 ${sections.length + 1}`)
+      if (!name) return draw()
+      sections.push({ id: 's' + Math.random().toString(36).slice(2, 8), name: name.trim() })
+      draw()
+    })
+    mask.querySelectorAll('[data-rename]').forEach((n) =>
+      n.addEventListener('click', async () => {
+        const i = +n.dataset.rename
+        const name = await askText('分组名', sections[i].name)
+        if (name) sections[i].name = name.trim()
+        draw()
+      })
+    )
+    mask.querySelectorAll('[data-delsec]').forEach((n) =>
+      n.addEventListener('click', async () => {
+        const i = +n.dataset.delsec
+        const sec = sections[i]
+        if (!(await askConfirm(`删除分组「${sec.name}」？里面的步骤会变成不分组。`))) return draw()
+        steps.forEach((st) => {
+          if (st.sectionId === sec.id) st.sectionId = ''
+        })
+        draft.conditions.forEach((c) => {
+          if (c.kind === 'GROUP_OK' && c.sectionId === sec.id) c.sectionId = ''
+        })
+        sections.splice(i, 1)
+        draw()
+      })
+    )
+    mask.querySelectorAll('select[data-sec]').forEach((sel) =>
+      sel.addEventListener('change', () => {
+        steps[+sel.dataset.sec].sectionId = sel.value
+      })
+    )
+    el('#mCancel').onclick = () => {
+      mask.classList.remove('show')
+      mask.innerHTML = ''
+    }
+    el('#mOk').onclick = () => {
+      f.judge = draft
+      f.sections = sections
+      touch(f)
+      scheduleSave()
+      mask.classList.remove('show')
+      mask.innerHTML = ''
+      renderAll()
+      toast(draft.enabled ? '判定已保存' : '已关闭功能判定')
+    }
+  }
+  draw()
 }
 
 function askConfirm(text) {

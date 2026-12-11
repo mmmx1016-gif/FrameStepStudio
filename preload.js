@@ -11,5 +11,10 @@ contextBridge.exposeInMainWorld('api', {
   appVersion: () => ipcRenderer.invoke('app-version'),
   checkUpdate: () => ipcRenderer.invoke('check-update'),
   installUpdate: (asset) => ipcRenderer.invoke('install-update', asset),
+  onUpdateProgress: (cb) => {
+    const h = (_e, payload) => cb(payload)
+    ipcRenderer.on('update-progress', h)
+    return () => ipcRenderer.removeListener('update-progress', h)
+  },
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
 })
