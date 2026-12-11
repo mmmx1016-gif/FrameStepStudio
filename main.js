@@ -148,12 +148,50 @@ function cmpVer(a, b) {
   return 0
 }
 
+/** 不带 token 时 GitHub API 容易撞限流，退一步用 releases/latest 的跳转拿版本号 */
+function latestTagByRedirect() {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      `https://github.com/${REPO}/releases/latest`,
+      { headers: { 'User-Agent': 'FrameStepStudio' } },
+      (res) => {
+        res.resume()
+        const loc = res.headers.location || ''
+        const m = loc.match(/\/releases\/tag\/(.+)$/)
+        if (m) resolve(decodeURIComponent(m[1]))
+        else reject(new Error('没有 release'))
+      }
+    )
+    req.on('error', reject)
+    req.setTimeout(8000, () => req.destroy(new Error('超时')))
+  })
+}
+
 async function checkUpdate() {
   const cur = app.getVersion()
   try {
     const rel = await httpsJson(`https://api.github.com/repos/${REPO}/releases/latest`)
-    const tag = rel.tag_name || ''
-    if (!rel || !tag) return { ok: false, error: '没拿到版本信息' }
+    let tag = (rel && rel.tag_name) || ''
+    if (!tag) {
+      tag = await latestTagByRedirect()
+      if (!tag) return { ok: false, error: '没拿到版本信息' }
+      return {
+        ok: true,
+        current: cur,
+        latest: tag,
+        hasUpdate: cmpVer(tag, cur) > 0,
+        notes: '',
+        asset:
+          cmpVer(tag, cur) > 0
+            ? {
+                name: `FrameStepStudio-${String(tag).replace(/^v/i, '')}-win64.exe`,
+                url: `https://github.com/${REPO}/releases/download/${tag}/FrameStepStudio-${String(tag).replace(/^v/i, '')}-win64.exe`,
+                size: 0,
+              }
+            : null,
+        page: `https://github.com/${REPO}/releases`,
+      }
+    }
     const assets = (rel.assets || []).filter((a) => /\.exe$/i.test(a.name))
     if (cmpVer(tag, cur) <= 0) return { ok: true, current: cur, latest: tag, hasUpdate: false }
     return {
@@ -166,7 +204,28 @@ async function checkUpdate() {
       page: rel.html_url,
     }
   } catch (err) {
-    return { ok: false, error: String(err && err.message ? err.message : err) }
+    try {
+      const tag = await latestTagByRedirect()
+      if (!tag) return { ok: false, error: String(err && err.message ? err.message : err) }
+      const has = cmpVer(tag, cur) > 0
+      return {
+        ok: true,
+        current: cur,
+        latest: tag,
+        hasUpdate: has,
+        notes: '',
+        asset: has
+          ? {
+              name: `FrameStepStudio-${String(tag).replace(/^v/i, '')}-win64.exe`,
+              url: `https://github.com/${REPO}/releases/download/${tag}/FrameStepStudio-${String(tag).replace(/^v/i, '')}-win64.exe`,
+              size: 0,
+            }
+          : null,
+        page: `https://github.com/${REPO}/releases`,
+      }
+    } catch {
+      return { ok: false, error: String(err && err.message ? err.message : err) }
+    }
   }
 }
 

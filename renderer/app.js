@@ -133,9 +133,8 @@ async function doCheckUpdate(silent) {
     if (!silent) toast('新版 v' + res.latest + ' 还没上传安装包，去 Releases 页面看看')
     return
   }
-  const ok = await askConfirm(
-    `有新版 v${res.latest}（现在 v${res.current}），下完直接启动新版？\n下载大小约 ${(res.asset.size / 1024 / 1024).toFixed(0)} MB`
-  )
+  const size = res.asset.size ? `\n下载大小约 ${(res.asset.size / 1024 / 1024).toFixed(0)} MB` : ''
+  const ok = await askConfirm(`有新版 v${res.latest}（现在 v${res.current}），下完直接启动新版？${size}`)
   if (!ok) return
   toast('正在下载新版…', 60000)
   const r = await window.api.installUpdate(res.asset)

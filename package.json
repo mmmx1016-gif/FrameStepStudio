@@ -1,7 +1,7 @@
 {
   "name": "framestep-studio",
   "productName": "帧序",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "帧序 — 从录屏到可执行流程：抽帧、框选、标注动作与判定，导出 zip",
   "main": "main.js",
   "author": "Aliothmoon",
