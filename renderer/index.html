@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>帧序</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">帧序</div>
+    <div class="crumb" id="crumb">功能库</div>
+    <div class="grow"></div>
+    <div class="top-actions" id="topActions"></div>
+  </div>
+
+  <div class="body">
+    <aside class="sidebar">
+      <div class="side-head">
+        <span>功能库</span>
+        <button class="btn mini" id="btnNew">新建功能</button>
+      </div>
+      <div class="feature-list" id="featureList"></div>
+      <div class="side-foot" id="sideFoot">勾选功能后可以一起打包</div>
+    </aside>
+
+    <main class="main" id="main"></main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <div class="modal-mask" id="modalMask"></div>
+
+  <script src="vendor/pinyin.js"></script>
+  <script src="vendor/jszip.min.js"></script>
+  <script src="store.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
