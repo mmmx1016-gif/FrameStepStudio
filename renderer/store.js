@@ -89,21 +89,21 @@ const BOX_ROLES = [
 ]
 const ROLE_CN = Object.fromEntries(BOX_ROLES.map((r) => [r.id, r.cn]))
 
-// 上一步没触发时怎么处理
+// 关联的一组图都没认出来时怎么处理
 const MISS_POLICIES = [
-  { id: 'WAIT_RETRY', cn: '等一会再看', hint: '先等一会，再看上一步的画面出现没有，最多试几次' },
-  { id: 'RETRY_PREV', cn: '重做上一步', hint: '把上一步整个再做一遍（适合弹窗没关掉、页面没进去）' },
-  { id: 'SKIP', cn: '跳过这一步', hint: '直接跳过本步，接着走后面的步骤，不报错' },
-  { id: 'ABORT', cn: '停下来', hint: '整条流程停在这里，算失败' },
+  { id: 'WAIT_RETRY', cn: '隔一会再找', hint: '每隔一段时间重新找一次，找够次数还没有再按失败算' },
+  { id: 'RETRY_PREV', cn: '重做上一步', hint: '把上一步整段重做一次，适合弹窗没关掉、页面卡在上一层' },
+  { id: 'SKIP', cn: '跳过这个位置', hint: '不报错，直接执行下一个流程位置' },
+  { id: 'ABORT', cn: '停在这里', hint: '整条功能停下，标记失败' },
 ]
 const DEFAULT_POLICY = { onMiss: 'WAIT_RETRY', waitMs: 3000, retries: 2 }
 
 function policySummary(p) {
   const v = Object.assign({}, DEFAULT_POLICY, p || {})
-  if (v.onMiss === 'SKIP') return '没触发 → 跳过这步'
-  if (v.onMiss === 'ABORT') return '没触发 → 停下'
-  if (v.onMiss === 'RETRY_PREV') return `没触发 → 重做上一步，最多 ${v.retries} 次`
-  return `没触发 → 等 ${v.waitMs}ms 再看，最多 ${v.retries} 次`
+  if (v.onMiss === 'SKIP') return '都没认出 → 跳过这个位置'
+  if (v.onMiss === 'ABORT') return '都没认出 → 停下'
+  if (v.onMiss === 'RETRY_PREV') return `都没认出 → 重做上一步，最多 ${v.retries} 次`
+  return `都没认出 → 每 ${v.waitMs}ms 重找，最多 ${v.retries} 次`
 }
 
 const ACTIONS = [
@@ -167,7 +167,6 @@ function newStep(patch) {
       enabled: true,
       settleMs: 0,
       groupId: '',
-      policy: Object.assign({}, DEFAULT_POLICY),
       boxes: [],
     },
     patch || {}
@@ -178,6 +177,7 @@ function newFeature(name) {
   return {
     id: uid(),
     name: name || '未命名功能',
+    groupPolicies: {},
     createdAt: Date.now(),
     updatedAt: Date.now(),
     sourceVideoName: '',
@@ -431,14 +431,16 @@ async function buildFeatureJson(feature, dirName, names) {
   lines.push(`  "stepCount": ${groups.size},`)
   lines.push('  "steps": [')
   ;[...groups.values()].forEach((members, gi) => {
-    lines.push(stepJson(members, bw, bh) + (gi === groups.size - 1 ? '' : ','))
+    const gid = members[0].step.groupId || ''
+    const policy = gid ? (feature.groupPolicies || {})[gid] : null
+    lines.push(stepJson(members, bw, bh, policy) + (gi === groups.size - 1 ? '' : ','))
   })
   lines.push('  ]')
   lines.push('}')
   return lines.join('\n')
 }
 
-function stepJson(members, bw, bh) {
+function stepJson(members, bw, bh, policy) {
   const main = members[0].step
   const mainName = members[0].name
   const out = []
@@ -456,9 +458,9 @@ function stepJson(members, bw, bh) {
   out.push(`      "imageWidth": ${main.w},`)
   out.push(`      "imageHeight": ${main.h},`)
   out.push(`      "variantCount": ${members.length},`)
-  const pol = Object.assign({}, DEFAULT_POLICY, main.policy || {})
+  const pol = Object.assign({}, DEFAULT_POLICY, policy || {})
   out.push(
-    `      "policy": {"onMiss": ${quote(pol.onMiss)}, "waitMs": ${pol.waitMs}, "retries": ${pol.retries}},`
+    `      "policy": {"onMiss": ${quote(pol.onMiss)}, "waitMs": ${pol.waitMs}, "retries": ${pol.retries}, "scope": "VARIANTS"},`
   )
   out.push(`      "boxes": ${boxJson(main, bw, bh, mainName.fileBase, '      ')},`)
   out.push('      "variants": [')
@@ -602,14 +604,15 @@ const README = `抽帧框选导出包
   wait.timeoutMs：最多等多久；waitMs：NONE 模式下死等的时长
   preDelayMs / postDelayMs：动作前后停顿
 
-前置容错（policy，每个 step 一个）
-  policy = { "onMiss": "WAIT_RETRY", "waitMs": 3000, "retries": 2 }
-  含义：执行到这一步时如果上一步的画面一直没出现，就按 onMiss 处理：
-    WAIT_RETRY  先等 waitMs 再看，最多 retries 次，还没有就按失败
-    RETRY_PREV  把上一步整个重做，最多 retries 次
-    SKIP        直接跳过本步，继续后面的步骤（不算失败）
-    ABORT       停在这里，整条功能算失败
-  retries = 0 表示不等也不重试，直接按 onMiss 走。
+变体组失配策略（policy，只对 variantCount > 1 的位置有效）
+  policy = { "onMiss": "WAIT_RETRY", "waitMs": 3000, "retries": 2, "scope": "VARIANTS" }
+  含义：这一组变体图执行时一张都没匹配到，按 onMiss 处理：
+    WAIT_RETRY  每隔 waitMs 重新找一次，最多 retries 次，还没有按失败
+    RETRY_PREV  把上一步整段重做，最多 retries 次
+    SKIP        跳过这个位置，直接执行下一个位置（不算失败）
+    ABORT       整条功能停下，标记失败
+  retries = 0 表示不重找，直接按 onMiss 走。
+  与框里的 wait 区分：wait.mode 是单个框等识别的时间，policy 是整组图都没认出来时才生效。
 
 顺序
   order 是执行顺序；同一 step 内 box 的 order 是点击顺序。

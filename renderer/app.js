@@ -196,15 +196,16 @@ function renderDetail(f) {
             ${s.timeMs ? `<span class="pill gray">${(s.timeMs / 1000).toFixed(1)}s</span>` : ''}
             ${diff ? `<span class="pill gray">${s.w}×${s.h}</span>` : ''}
             ${group.length > 1 ? `<span class="pill">${gi + 1}/${group.length} 变体</span>` : ''}
-            ${(s.policy && s.policy.onMiss && s.policy.onMiss !== 'WAIT_RETRY') || (s.policy && s.policy.retries === 0)
-              ? `<span class="pill gray">${esc(policySummary(s.policy))}</span>`
-              : ''}
+            ${(() => {
+              const gp = s.groupId ? (f.groupPolicies || {})[s.groupId] : null
+              return gp ? `<span class="pill gray">${esc(policySummary(gp))}</span>` : ''
+            })()}
           </div>
           <div class="step-ops">
             ${s.source === 'WAIT_ONLY' ? '' : `<span data-box="${i}">框选</span>`}
             <span data-up="${i}">上移</span>
             <span data-down="${i}">下移</span>
-            <span data-policy="${i}">策略</span>
+            ${s.groupId ? `<span data-policy="${i}">变体策略</span>` : ''}
             <span data-toggle="${i}">${s.enabled ? '停用' : '启用'}</span>
             <span class="del" data-del="${i}">删除</span>
           </div>
@@ -294,9 +295,12 @@ function bindDetail(f) {
     node.addEventListener('click', async (e) => {
       e.stopPropagation()
       const step = f.steps[+node.dataset.policy]
-      const next = await askPolicy(step.policy)
+      if (!step.groupId) return
+      f.groupPolicies = f.groupPolicies || {}
+      const count = f.steps.filter((x) => x.groupId === step.groupId).length
+      const next = await askPolicy(f.groupPolicies[step.groupId], count)
       if (!next) return
-      step.policy = next
+      f.groupPolicies[step.groupId] = next
       touch(f)
       renderDetail(f)
       toast('策略已保存：' + policySummary(next))
@@ -1440,14 +1444,16 @@ function askText(title, defaultValue = '') {
 }
 
 /** 上一步没触发时怎么办：选择 + 等待时长 + 次数 */
-function askPolicy(current) {
+function askPolicy(current, variantCount) {
   const cur = Object.assign({}, DEFAULT_POLICY, current || {})
+  const n = variantCount || 2
   return new Promise((res) => {
     const mask = el('#modalMask')
     const draw = () => {
       mask.innerHTML = `<div class="modal" style="width:460px">
-        <h3>这一步没触发怎么办</h3>
-        <div class="hint" style="margin:-6px 0 10px">执行到这里时，如果上一步的画面一直没出现，就按下面选的来，不会直接卡死。</div>
+        <h3>这 ${n} 张图都没认出来时</h3>
+        <div class="hint" style="margin:-6px 0 6px">这个位置关联了 ${n} 张图。执行到这里时，如果 ${n} 张一张都没在画面上匹配到，就按下面选的来。</div>
+        <div class="hint" style="margin:0 0 10px">只影响这一组图整体。框里的「等出现 / 等消失」是单个框自己的识别时间，和这里不冲突。</div>
         <div id="mRoles">
           ${MISS_POLICIES.map(
             (p) => `<div class="action-opt ${cur.onMiss === p.id ? 'active' : ''}" data-miss="${p.id}">
@@ -1456,9 +1462,9 @@ function askPolicy(current) {
         </div>
         ${
           cur.onMiss === 'WAIT_RETRY' || cur.onMiss === 'RETRY_PREV'
-            ? `<div class="field" style="margin-top:12px"><label>一次等多久 (ms)</label>
+            ? `<div class="field" style="margin-top:12px"><label>隔多久重找一次 (ms)</label>
                  <input type="number" id="mWait" value="${cur.waitMs}" step="500" min="200" max="60000" /></div>
-               <div class="field"><label>最多几次</label>
+               <div class="field"><label>最多找几次</label>
                  <input type="number" id="mRetry" value="${cur.retries}" step="1" min="0" max="10" /></div>`
             : `<div class="hint" style="margin-top:10px">这个策略不等待，直接按选择处理。</div>`
         }
