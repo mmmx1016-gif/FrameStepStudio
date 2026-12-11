@@ -179,11 +179,12 @@ function renderDetail(f) {
                           ? (() => {
                               const validBoxes = s.boxes.filter(boxValid)
                               const logicCn = b.link.logic === 'ANY' ? '或' : b.link.logic === 'NOR' ? '都不是' : '且'
-                              if (b.link.stopOnly) return `<span class="pill gray">${b.link.conditions.length} 条${logicCn}→只判定</span>`
-                              const n = validBoxes.findIndex((x) => x.id === b.link.thenBoxId) + 1
-                              return n > 0
-                                ? `<span class="pill gray">${b.link.conditions.length} 条${logicCn}→框${n}</span>`
-                                : ''
+                              const nos = linkActions(b.link)
+                                .map((id) => validBoxes.findIndex((x) => x.id === id) + 1)
+                                .filter((n) => n > 0)
+                              const actCn = nos.length ? nos.map((n) => '框' + n).join('→') : '只判定'
+                              const outCn = b.link.outcome && b.link.outcome !== 'CONTINUE' ? '·' + OUTCOME_CN[b.link.outcome] : ''
+                              return `<span class="pill gray">${b.link.conditions.length} 条${logicCn}→${actCn}${outCn}</span>`
                             })()
                           : '')
                     )
@@ -884,7 +885,7 @@ function renderPanel(f, i) {
       </div>
       <div class="hint">${
         link
-          ? '做完这一步先判断画面；条件成立就补做一个动作，只补一次，不循环。'
+          ? '做完这一步先判断画面；条件成立就按顺序做几个动作，再按「做完之后」决定往哪走。'
           : '点完就往下走，不额外判断。'
       }</div>`
 
@@ -922,16 +923,33 @@ function renderPanel(f, i) {
         })
         html += `<button class="btn ghost" id="bAddCond" style="width:100%;margin-top:4px">＋ 加一条条件</button>`
 
-        html += `<label style="margin-top:8px">条件成立时</label>
-          <select id="bThen">
-            <option value="__stop__" ${link.stopOnly ? 'selected' : ''}>只判定，不动作</option>
-            ${others
-              .map(
-                (b) =>
-                  `<option value="${b.id}" ${!link.stopOnly && link.thenBoxId === b.id ? 'selected' : ''}>补做框 ${noOf(b.id)}${b.label ? '·' + esc(b.label) : ''} 的动作</option>`
-              )
-              .join('')}
+        const acts = linkActions(link)
+        html += `<label style="margin-top:8px">条件成立时依次做（按顺序）</label>`
+        if (!acts.length) html += `<div class="hint">还没选动作，只做判定</div>`
+        acts.forEach((id, ai) => {
+          const no = noOf(id)
+          html += `<div class="cond-card" style="display:flex;align-items:center;gap:8px">
+            <span style="font-size:12px;flex:1">${ai + 1}. ${no > 0 ? '框 ' + no : '（已失效的框）'}</span>
+            ${ai > 0 ? `<span class="link-del" data-actup="${ai}" style="font-size:11px;color:var(--sub);cursor:pointer">上移</span>` : ''}
+            <span class="link-del" data-delact="${ai}" style="font-size:11px;color:#e23b3b;cursor:pointer">删除</span>
+          </div>`
+        })
+        html += `<select id="bAddAct"><option value="">＋ 加一个动作（选一个框）</option>
+          ${others
+            .map((b) => `<option value="${b.id}">框 ${noOf(b.id)}${b.label ? '·' + esc(b.label) : ''}</option>`)
+            .join('')}
+        </select>`
+
+        html += `<label style="margin-top:8px">做完这些之后</label>
+          <select id="bOutcome">
+            ${LINK_OUTCOMES.map(
+              (o) => `<option value="${o.id}" ${(link.outcome || 'CONTINUE') === o.id ? 'selected' : ''}>${o.cn} —— ${o.hint}</option>`
+            ).join('')}
           </select>`
+        if ((link.outcome || 'CONTINUE') === 'WAIT') {
+          html += `<label style="margin-top:8px">停多久 (ms)</label>
+            <input type="number" id="bOutcomeWait" value="${link.outcomeWaitMs || 1000}" step="500" min="100" max="60000" />`
+        }
 
         html += `<label style="margin-top:8px">最多判定多久 (ms)</label>
           <input type="number" id="bLinkTimeout" value="${link.timeoutMs}" step="500" min="300" max="60000" />`
@@ -1052,16 +1070,42 @@ function bindPanel(f, i, sel) {
     touch(f)
     renderPanel(f, i)
   })
-  el('#bThen')?.addEventListener('change', (e) => {
-    if (e.target.value === '__stop__') {
-      sel.link.stopOnly = true
-      sel.link.thenBoxId = ''
-    } else {
-      sel.link.stopOnly = false
-      sel.link.thenBoxId = e.target.value
-    }
+  el('#bAddAct')?.addEventListener('change', (e) => {
+    if (!e.target.value) return
+    sel.link.thenBoxIds = linkActions(sel.link).concat(e.target.value)
+    delete sel.link.thenBoxId
+    delete sel.link.stopOnly
     touch(f)
     renderPanel(f, i)
+  })
+  p.querySelectorAll('[data-delact]').forEach((node) =>
+    node.addEventListener('click', () => {
+      const list = linkActions(sel.link)
+      list.splice(+node.dataset.delact, 1)
+      sel.link.thenBoxIds = list
+      delete sel.link.thenBoxId
+      touch(f)
+      renderPanel(f, i)
+    })
+  )
+  p.querySelectorAll('[data-actup]').forEach((node) =>
+    node.addEventListener('click', () => {
+      const ai = +node.dataset.actup
+      const list = linkActions(sel.link)
+      const v = list.splice(ai, 1)[0]
+      list.splice(ai - 1, 0, v)
+      sel.link.thenBoxIds = list
+      touch(f)
+      renderPanel(f, i)
+    })
+  )
+  el('#bOutcome')?.addEventListener('change', (e) => {
+    sel.link.outcome = e.target.value
+    touch(f)
+    renderPanel(f, i)
+  })
+  el('#bOutcomeWait')?.addEventListener('input', (e) => {
+    sel.link.outcomeWaitMs = Math.min(60000, Math.max(100, +e.target.value || 1000))
   })
   el('#bLinkTimeout')?.addEventListener('input', (e) => {
     sel.link.timeoutMs = Math.min(60000, Math.max(300, +e.target.value || 5000))

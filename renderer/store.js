@@ -206,8 +206,9 @@ function migrateFeature(feature) {
         b.link = {
           logic: 'ALL',
           conditions: [{ boxId: b.id, visible: true }],
-          thenBoxId: b.onFailBoxId,
-          stopOnly: false,
+          thenBoxIds: [b.onFailBoxId],
+          outcome: 'CONTINUE',
+          outcomeWaitMs: 1000,
           timeoutMs: b.timeoutMs || 5000,
           once: true,
         }
@@ -220,21 +221,39 @@ function migrateFeature(feature) {
   return changed
 }
 
+const LINK_OUTCOMES = [
+  { id: 'CONTINUE', cn: '继续往下走', hint: '接着执行本步后面的框' },
+  { id: 'WAIT', cn: '停一会再继续', hint: '先停一段指定时长，再往下走' },
+  { id: 'NEXT_STEP', cn: '直接进下一个位置', hint: '不再执行本步剩下的框' },
+  { id: 'RETRY_STEP', cn: '重做这个位置', hint: '把这个位置整套重来一遍（含变体判断）' },
+  { id: 'SKIP_STEP', cn: '跳过这个位置', hint: '跳到下一个流程位置，不报错' },
+  { id: 'ABORT', cn: '停下，算失败', hint: '整条功能终止' },
+]
+const OUTCOME_CN = Object.fromEntries(LINK_OUTCOMES.map((o) => [o.id, o.cn]))
+
 function newLink(selfId, otherId, timeoutMs) {
   return {
     logic: 'ALL',
     conditions: [{ boxId: selfId, visible: true }],
-    thenBoxId: otherId || '',
-    stopOnly: !otherId,
+    thenBoxIds: otherId ? [otherId] : [],
+    outcome: 'CONTINUE',
+    outcomeWaitMs: 1000,
     timeoutMs: timeoutMs || 5000,
     once: true,
   }
 }
 
+/** 老数据里是 thenBoxId / stopOnly，读的时候并过来 */
+function linkActions(link) {
+  if (!link) return []
+  if (Array.isArray(link.thenBoxIds) && link.thenBoxIds.length) return link.thenBoxIds
+  return link.thenBoxId ? [link.thenBoxId] : []
+}
+
 function linkReady(link) {
   if (!link) return false
   const hasCond = (link.conditions || []).some((c) => c.boxId)
-  return hasCond && (!!link.thenBoxId || !!link.stopOnly)
+  return hasCond && (linkActions(link).length > 0 || (link.outcome || 'CONTINUE') !== 'CONTINUE')
 }
 
 function triggerJson(link, orderOf) {
@@ -244,8 +263,11 @@ function triggerJson(link, orderOf) {
     .map((c) => ({ no: orderOf(c.boxId), state: c.visible ? 'VISIBLE' : 'NOT_VISIBLE' }))
     .filter((c) => c.no > 0)
   if (!conds.length) return 'null'
-  const thenNo = link.stopOnly ? -1 : orderOf(link.thenBoxId)
-  const then = thenNo > 0 ? `{"box": ${thenNo}, "action": "RUN_BOX"}` : '{"action": "STOP_CHECK"}'
+  const actionNos = linkActions(link)
+    .map((id) => orderOf(id))
+    .filter((no) => no > 0)
+  const acts = actionNos.map((no) => `{"box": ${no}, "action": "RUN_BOX"}`).join(',')
+  const then = `{"actions": [${acts}], "outcome": "${link.outcome || 'CONTINUE'}", "waitMs": ${link.outcomeWaitMs || 0}}`
   const list = conds.map((c) => `{"box": ${c.no}, "state": "${c.state}"}`).join(',')
   return `{"when": {"logic": "${link.logic}", "conditions": [${list}]}, "then": ${then}, "timeoutMs": ${link.timeoutMs}, "once": ${!!link.once}}`
 }
@@ -258,16 +280,26 @@ function linkDescribe(link, noOf, selfNo) {
       return n > 0 ? `框 ${n} ${c.visible ? '出现' : '消失'}` : null
     })
     .filter(Boolean)
-  const then = link.stopOnly
-    ? '只判定，不做动作'
-    : (() => {
-        const n = noOf(link.thenBoxId)
-        return n > 0 ? `补做「框 ${n}」的动作一次` : '补做关联框的动作一次'
-      })()
+  const actNos = linkActions(link)
+    .map((id) => noOf(id))
+    .filter((n) => n > 0)
+  const actText = actNos.length ? '依次做 ' + actNos.map((n) => `「框 ${n}」`).join(' → ') : '不做动作'
+  const after =
+    link.outcome === 'WAIT'
+      ? `，做完停 ${link.outcomeWaitMs || 0} ms 再继续`
+      : link.outcome === 'NEXT_STEP'
+      ? '，然后直接进下一个位置'
+      : link.outcome === 'RETRY_STEP'
+      ? '，然后把这个位置重做一遍'
+      : link.outcome === 'SKIP_STEP'
+      ? '，然后跳过这个位置'
+      : link.outcome === 'ABORT'
+      ? '，然后整条功能停下'
+      : '，做完继续'
   return (
     `点完「框 ${selfNo}」后，在 ${link.timeoutMs} ms 内盯着：` +
     (conds.length ? conds.join(joiner) : '（还没选条件）') +
-    `。成立就${then}，然后继续；不成立就直接继续。`
+    `。成立就${actText}${after}；不成立就直接继续。`
   )
 }
 
